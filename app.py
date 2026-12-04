@@ -111,14 +111,29 @@ def normalisasi_nomor(nomor):
     return clean
 
 
+def kolom_telepon(uid, models):
+    fields = models.execute_kw(
+        ODOO_DB, uid, ODOO_PASS, "crm.lead", "fields_get",
+        [["phone", "mobile"]], {"attributes": ["type"]}
+    )
+    return [field for field in ("phone", "mobile") if field in fields]
+
+
+def domain_telepon(fields, operator, value):
+    if not fields:
+        raise ValueError("Kolom telepon CRM tidak tersedia")
+    return ["|"] * (len(fields) - 1) + [[field, operator, value] for field in fields]
+
+
 def cari_atau_buat_lead_odoo(uid, models, no_hp, nama="Pelanggan"):
     nomor_clean = normalisasi_nomor(no_hp)
     tail = nomor_clean[-9:] if len(nomor_clean) >= 9 else nomor_clean
 
+    fields = kolom_telepon(uid, models)
     lead_ids = models.execute_kw(
         ODOO_DB, uid, ODOO_PASS,
         "crm.lead", "search",
-        [[["|", ["phone", "ilike", tail], ["mobile", "ilike", tail]]]],
+        [domain_telepon(fields, "ilike", tail)],
         {"limit": 1, "order": "id desc"}
     )
     if lead_ids:
@@ -129,8 +144,7 @@ def cari_atau_buat_lead_odoo(uid, models, no_hp, nama="Pelanggan"):
         "crm.lead", "create", [{
             "name": f"WA Properti: {nomor_clean}",
             "contact_name": nama or nomor_clean,
-            "phone": nomor_clean,
-            "mobile": nomor_clean,
+            **{field: nomor_clean for field in fields},
             "type": "opportunity",
             "description": "Prospek otomatis dari WhatsApp Cloud API Alexandrine Property"
         }]
@@ -168,10 +182,11 @@ def ambil_konteks_chat_odoo(no_hp, limit=6):
         uid, models = get_odoo_connection()
         nomor_clean = normalisasi_nomor(no_hp)
         tail = nomor_clean[-9:] if len(nomor_clean) >= 9 else nomor_clean
+        fields = kolom_telepon(uid, models)
         lead_ids = models.execute_kw(
             ODOO_DB, uid, ODOO_PASS,
             "crm.lead", "search",
-            [[["|", ["phone", "ilike", tail], ["mobile", "ilike", tail]]]],
+            [domain_telepon(fields, "ilike", tail)],
             {"limit": 1, "order": "id desc"}
         )
         if not lead_ids:
@@ -349,11 +364,12 @@ def api_inbox_data():
 
     try:
         uid, models = get_odoo_connection(InboxOdooTransport)
+        fields = kolom_telepon(uid, models)
         leads = models.execute_kw(
             ODOO_DB, uid, ODOO_PASS,
             "crm.lead", "search_read",
-            [[["|", ["phone", "!=", False], ["mobile", "!=", False]]]],
-            {"fields": ["id", "name", "contact_name", "phone", "mobile", "description"], "order": "write_date desc", "limit": 25}
+            [domain_telepon(fields, "!=", False)],
+            {"fields": ["id", "name", "contact_name", *fields, "description"], "order": "write_date desc", "limit": 25}
         )
 
         if not leads:
