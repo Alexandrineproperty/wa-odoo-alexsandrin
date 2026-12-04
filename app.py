@@ -76,18 +76,31 @@ processed_msg_ids = set()
 # ==============================================================================
 # 3. KONEKSI ODOO CRM & CHATTER (PENYIMPANAN PERMANEN)
 # ==============================================================================
-def get_odoo_connection():
+class InboxOdooTransport(xmlrpc.client.SafeTransport):
+    def make_connection(self, host):
+        connection = super().make_connection(host)
+        connection.timeout = 5
+        return connection
+
+
+def get_odoo_connection(transport_factory=None):
     raw_url = ODOO_URL.strip().rstrip("/")
     if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
         url_odoo = f"https://{raw_url}"
     else:
         url_odoo = raw_url
 
-    common = xmlrpc.client.ServerProxy(f"{url_odoo}/xmlrpc/2/common", allow_none=True)
+    common = xmlrpc.client.ServerProxy(
+        f"{url_odoo}/xmlrpc/2/common", allow_none=True,
+        transport=transport_factory() if transport_factory and url_odoo.startswith("https://") else None
+    )
     uid = common.authenticate(ODOO_DB, ODOO_USER, ODOO_PASS, {})
     if not uid:
         raise Exception("Gagal otentikasi Odoo")
-    models = xmlrpc.client.ServerProxy(f"{url_odoo}/xmlrpc/2/object", allow_none=True)
+    models = xmlrpc.client.ServerProxy(
+        f"{url_odoo}/xmlrpc/2/object", allow_none=True,
+        transport=transport_factory() if transport_factory and url_odoo.startswith("https://") else None
+    )
     return uid, models
 
 
@@ -335,7 +348,7 @@ def api_inbox_data():
         return jsonify({"error": "Unauthorized"}), 401
 
     try:
-        uid, models = get_odoo_connection()
+        uid, models = get_odoo_connection(InboxOdooTransport)
         leads = models.execute_kw(
             ODOO_DB, uid, ODOO_PASS,
             "crm.lead", "search_read",
@@ -365,11 +378,11 @@ def api_inbox_data():
             ODOO_DB, uid, ODOO_PASS,
             "mail.message", "search_read",
             [[["model", "=", "crm.lead"], ["res_id", "in", lead_ids], ["body", "!=", False]]],
-            {"fields": ["res_id", "body", "date"], "order": "date asc", "limit": 400}
+            {"fields": ["res_id", "body", "date"], "order": "date desc, id desc", "limit": 20}
         )
 
         chats = {}
-        for msg in messages:
+        for msg in reversed(messages):
             lid = msg["res_id"]
             if lid not in lead_map:
                 continue
@@ -421,7 +434,8 @@ def api_inbox_data():
 
         return jsonify({"chats": chats, "paused": bot_paused})
     except Exception as e:
-        return jsonify({"error": str(e), "chats": {}, "paused": bot_paused}), 500
+        app.logger.exception("Gagal mengambil riwayat Web Inbox dari Odoo")
+        return jsonify({"error": "Riwayat percakapan gagal dimuat.", "chats": {}, "paused": {}}), 503
 
 
 @app.route("/api/inbox/send", methods=["POST"])
@@ -496,7 +510,10 @@ INBOX_HTML = """
     <button class="btn-bot" id="btn-bot" onclick="toggleBot()">Rina AI: AKTIF</button>
   </div>
 
-  <div id="list-view"><div class="empty">Memuat riwayat percakapan dari Odoo CRM...</div></div>
+  <div id="history-status" role="status" hidden style="padding:12px;background:#fff3cd;">
+    Riwayat percakapan gagal dimuat. <button type="button" onclick="fetchData()">Coba lagi</button>
+  </div>
+  <div id="list-view"><div class="empty" id="history-loading">Memuat riwayat percakapan dari Odoo CRM...</div></div>
 
   <div id="chat-view">
     <div id="messages"></div>
@@ -519,14 +536,31 @@ INBOX_HTML = """
       .replace(/"/g, "&quot;");
   }
 
+  let loading = false;
+  const historyStatus = document.getElementById("history-status");
+
   async function fetchData() {
+    if (loading) return;
+    loading = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 18000);
     try {
-      const res = await fetch(`/api/inbox/data?pin=${encodeURIComponent(PIN)}`);
-      if (res.ok) {
-        allData = await res.json();
-        renderUI();
-      }
-    } catch (e) {}
+      const res = await fetch(`/api/inbox/data?pin=${encodeURIComponent(PIN)}`, {
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      allData = await res.json();
+      renderUI();
+      historyStatus.hidden = true;
+    } catch (e) {
+      const placeholder = document.getElementById("history-loading");
+      if (placeholder) placeholder.remove();
+      historyStatus.hidden = false;
+    } finally {
+      clearTimeout(timeout);
+      loading = false;
+    }
   }
 
   function renderUI() {
