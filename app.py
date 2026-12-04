@@ -365,18 +365,29 @@ def api_inbox_data():
     try:
         uid, models = get_odoo_connection(InboxOdooTransport)
         fields = kolom_telepon(uid, models)
-        leads = models.execute_kw(
-            ODOO_DB, uid, ODOO_PASS,
-            "crm.lead", "search_read",
-            [domain_telepon(fields, "!=", False)],
-            {"fields": ["id", "name", "contact_name", *fields, "description"], "order": "write_date desc", "limit": 25}
+        messages = models.execute_kw(
+            ODOO_DB, uid, ODOO_PASS, "mail.message", "search_read",
+            [[["model", "=", "crm.lead"], "|", "|", ["body", "ilike", "[WA Masuk]"],
+              ["body", "ilike", "[BOT]"], ["body", "ilike", "[ADMIN]"]]],
+            {"fields": ["res_id", "body", "date"], "order": "date desc, id desc", "limit": 20}
         )
+        recent_ids = list({message["res_id"] for message in messages})
+        lead_fields = ["id", "name", "contact_name", *fields, "description"]
+        leads = models.execute_kw(
+            ODOO_DB, uid, ODOO_PASS, "crm.lead", "search_read",
+            [[["id", "in", recent_ids]]], {"fields": lead_fields}
+        ) if recent_ids else []
+        legacy = models.execute_kw(
+            ODOO_DB, uid, ODOO_PASS, "crm.lead", "search_read",
+            [[["description", "ilike", "Pesan Masuk:"], ["id", "not in", recent_ids]]],
+            {"fields": lead_fields, "order": "write_date desc", "limit": 25}
+        )
+        leads.extend(legacy)
 
         if not leads:
             return jsonify({"chats": {}, "paused": bot_paused})
 
         lead_map = {}
-        lead_ids = []
         for l in leads:
             raw_phone = l.get("phone") or l.get("mobile") or ""
             clean_num = normalisasi_nomor(raw_phone)
@@ -388,14 +399,6 @@ def api_inbox_data():
                     "name": nama_tampil,
                     "description": l.get("description") or ""
                 }
-                lead_ids.append(l["id"])
-
-        messages = models.execute_kw(
-            ODOO_DB, uid, ODOO_PASS,
-            "mail.message", "search_read",
-            [[["model", "=", "crm.lead"], ["res_id", "in", lead_ids], ["body", "!=", False]]],
-            {"fields": ["res_id", "body", "date"], "order": "date desc, id desc", "limit": 20}
-        )
 
         chats = {}
         for msg in reversed(messages):
